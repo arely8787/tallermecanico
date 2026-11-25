@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, onMounted, onUnmounted } from 'vue'
+import { revokeSession } from './services/session'
+import { consumeRecoveryToken } from './utils/recoveryLink'
 import Swal from 'sweetalert2'
 import StatusManagement from './components/StatusManagement.vue'
 import VehicleRegistration from './components/VehicleRegistration.vue'
 import VehicleLookup from './components/VehicleLookup.vue'
 import ClientEditModal from './components/ClientEditModal.vue'
 
-const screen = ref('login'), notice = ref(''), error = ref(''), devToken = ref(''), loading = ref(false)
+const screen = ref('login'), notice = ref(''), error = ref(''), loading = ref(false)
 const session = ref(null), employees = ref([]), workshops = ref([]), activeWorkshops = ref([]), states = ref([])
 const editingClientId = ref(null), editingWorkshopId = ref(null), selectedPhoto = ref(null), photoPreview = ref(''), workshopPhoto = ref(null)
 const clientEditOpen = ref(false), vehicleClient = ref(null), vehicleInitialMode = ref('list'), vehicleReturnScreen = ref('welcome')
@@ -15,6 +17,19 @@ const adminClients = ref([]), adminClientPage = ref(0), adminClientTotalPages = 
 const adminClientFilter = reactive({ workshopId: '', order: 'asc' })
 const login = reactive({ email: '', password: '' })
 const forgot = reactive({ email: '' }), reset = reactive({ token: '', password: '', confirm: '' })
+/** Consume el enlace del correo y conserva el token únicamente en el formulario en memoria. */
+function openRecoveryLink() {
+  const token = consumeRecoveryToken(window.location, window.history)
+  if (token === null) return
+  reset.token = token
+  reset.password = ''; reset.confirm = ''
+  notice.value = ''; error.value = token ? '' : 'El enlace de recuperación no es válido. Solicita uno nuevo.'
+  screen.value = token ? 'reset' : 'forgot'
+}
+openRecoveryLink()
+onMounted(() => window.addEventListener('hashchange', openRecoveryLink))
+onUnmounted(() => window.removeEventListener('hashchange', openRecoveryLink))
+
 const emptyClient = () => ({ fullName: '', alternativeContactName: '', age: '', birthDate: '', phone: '', occupation: '', email: '', street: '', neighborhood: '', municipality: '', state: '', postalCode: '', branchCode: '', workshopId: '' })
 const clientForm = reactive(emptyClient())
 const emptyWorkshop = () => ({ name: '', legalName: '', rfc: '', phone: '', personalPhone: '', email: '', street: '', neighborhood: '', municipality: '', state: '', postalCode: '' })
@@ -47,13 +62,13 @@ async function submitLogin() {
 }
 async function submitForgot() {
   clear(); loading.value = true
-  try { const data = await api('/api/auth/forgot-password', forgot); notice.value = data.message; devToken.value = data.developmentToken || ''; if (devToken.value) reset.token = devToken.value } catch (exception) { error.value = exception.message } finally { loading.value = false }
+  try { const data = await api('/api/auth/forgot-password', forgot); notice.value = data.message } catch (exception) { error.value = exception.message } finally { loading.value = false }
 }
 async function submitReset() {
   clear()
   if (reset.password !== reset.confirm) { error.value = 'Las contraseñas no coinciden.'; return }
   loading.value = true
-  try { const data = await api('/api/auth/reset-password', reset); notice.value = data.message; screen.value = 'login' } catch (exception) { error.value = exception.message } finally { loading.value = false }
+  try { const data = await api('/api/auth/reset-password', reset); notice.value = data.message; Object.assign(reset, { token: '', password: '', confirm: '' }); screen.value = 'login' } catch (exception) { error.value = exception.message } finally { loading.value = false }
 }
 async function loadPhoto(url) {
   const response = await fetch(url, { headers: { Authorization: `Bearer ${session.value.token}` } })
@@ -204,7 +219,18 @@ async function navigate(target) {
   if (target === 'team') { await loadEmployees(); return }
   if (target === 'workshops') await loadWorkshops(true)
 }
-function logout() { sidebarExpanded.value = false; session.value = null; employees.value = []; workshops.value = []; activeWorkshops.value = []; states.value = []; screen.value = 'login'; clear() }
+const loggingOut = ref(false)
+/** Evita cierres duplicados y conserva la sesión si no se confirma la revocación remota. */
+async function logout() {
+  if (loggingOut.value) return
+  loggingOut.value = true
+  try {
+    if (session.value?.token) await revokeSession(session.value.token)
+  } catch {
+    error.value = 'No se pudo cerrar la sesión. Inténtalo de nuevo.'
+    return
+  } finally { loggingOut.value = false }
+  sidebarExpanded.value = false; session.value = null; employees.value = []; workshops.value = []; activeWorkshops.value = []; states.value = []; screen.value = 'login'; clear() }
 </script>
 
 <template>
@@ -233,8 +259,8 @@ function logout() { sidebarExpanded.value = false; session.value = null; employe
       <div v-if="notice" class="mb-5 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{{ notice }}</div><div v-if="error" class="mb-5 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{{ error }}</div>
 
       <form v-if="screen === 'login'" class="space-y-5" @submit.prevent="submitLogin"><label class="block text-sm font-medium">Correo electrónico<input v-model="login.email" type="email" required placeholder="nombre@taller.com"></label><label class="block text-sm font-medium">Contraseña<input v-model="login.password" type="password" required placeholder="••••••••"></label><button type="button" class="text-sm font-semibold text-lilac-700" @click="screen = 'forgot'; clear()">¿Olvidaste tu contraseña?</button><button :disabled="loading" class="w-full rounded-xl bg-lilac-700 py-3 font-semibold text-white">{{ loading ? 'Validando…' : 'Iniciar sesión' }}</button></form>
-      <form v-else-if="screen === 'forgot'" class="space-y-5" @submit.prevent="submitForgot"><p class="text-sm text-slate-500">Te enviaremos un enlace seguro para restablecer tu contraseña.</p><label class="block text-sm font-medium">Correo electrónico<input v-model="forgot.email" type="email" required></label><button :disabled="loading" class="w-full rounded-xl bg-lilac-700 py-3 font-semibold text-white">Enviar instrucciones</button><div v-if="devToken" class="rounded-xl bg-amber-50 p-3 text-xs text-amber-800">Modo desarrollo — token: <code class="break-all">{{ devToken }}</code><button type="button" class="mt-2 block font-bold underline" @click="screen = 'reset'">Continuar con el token</button></div><button type="button" class="w-full text-sm font-semibold text-lilac-700" @click="screen = 'login'; clear()">Volver</button></form>
-      <form v-else-if="screen === 'reset'" class="space-y-4" @submit.prevent="submitReset"><label class="block text-sm font-medium">Token de recuperación<input v-model="reset.token" required></label><label class="block text-sm font-medium">Nueva contraseña<input v-model="reset.password" type="password" minlength="8" required></label><label class="block text-sm font-medium">Confirmar contraseña<input v-model="reset.confirm" type="password" required></label><button :disabled="loading" class="w-full rounded-xl bg-lilac-700 py-3 font-semibold text-white">Guardar contraseña</button></form>
+      <form v-else-if="screen === 'forgot'" class="space-y-5" @submit.prevent="submitForgot"><p class="text-sm text-slate-500">Te enviaremos un enlace seguro para restablecer tu contraseña.</p><label class="block text-sm font-medium">Correo electrónico<input v-model="forgot.email" type="email" required></label><button :disabled="loading" class="w-full rounded-xl bg-lilac-700 py-3 font-semibold text-white">Enviar instrucciones</button><button type="button" class="w-full text-sm font-semibold text-lilac-700" @click="screen = 'login'; clear()">Volver</button></form>
+      <form v-else-if="screen === 'reset'" class="space-y-4" @submit.prevent="submitReset"><label class="block text-sm font-medium">Token de recuperación<input v-model="reset.token" type="password" readonly required autocomplete="off"></label><label class="block text-sm font-medium">Nueva contraseña<input v-model="reset.password" type="password" minlength="8" required></label><label class="block text-sm font-medium">Confirmar contraseña<input v-model="reset.confirm" type="password" required></label><button :disabled="loading" class="w-full rounded-xl bg-lilac-700 py-3 font-semibold text-white">Guardar contraseña</button></form>
       <div v-else-if="screen === 'welcome'" class="rounded-2xl border border-lilac-100 bg-white p-6 shadow-sm"><div class="mb-4 text-3xl">✓</div><p class="text-slate-600">Tu acceso fue autorizado.</p><p v-if="!canManageEmployees" class="mt-4 text-sm text-slate-500">Tu rol no tiene permisos de administración.</p></div>
       <section v-else-if="screen === 'employees'"><div class="mb-5 flex items-center justify-between"><p class="text-sm text-slate-500">{{ employees.length }} usuario(s)</p><button class="rounded-xl bg-lilac-700 px-4 py-2 text-sm font-semibold text-white" @click="screen = 'employeeForm'; clear()">Nuevo empleado</button></div><div class="grid gap-3"><article v-for="employee in employees" :key="employee.id" class="rounded-2xl border border-lilac-100 bg-white p-4 shadow-sm"><div class="flex items-start justify-between gap-3"><div><p class="font-semibold">{{ employee.name }}</p><p class="text-sm text-slate-500">{{ employee.email }} · {{ employee.role }} · {{ employee.status }}</p></div><div class="flex gap-3 text-sm font-semibold text-lilac-700"><button @click="toggleEmployeeStatus(employee)">{{ employee.status === 'ACTIVE' ? 'Suspender' : 'Reactivar' }}</button><button class="text-rose-700" @click="deleteEmployee(employee)">Eliminar</button></div></div></article></div><button class="mt-6 text-sm font-semibold text-lilac-700" @click="screen = 'welcome'">Volver</button></section>
       <form v-else-if="screen === 'employeeForm'" class="space-y-4" @submit.prevent="submitEmployee"><label class="block text-sm font-medium">Nombre completo<input v-model="employeeForm.name" required maxlength="150"></label><label class="block text-sm font-medium">Correo electrónico<input v-model="employeeForm.email" type="email" required></label><label class="block text-sm font-medium">Contraseña temporal<input v-model="employeeForm.password" type="password" minlength="8" required></label><label class="block text-sm font-medium">Rol<select v-model="employeeForm.role"><option value="GERENTE">Gerente</option><option value="AUXILIAR">Auxiliar</option><option value="MECANICO">Mecánico</option><option value="RECEPCIONISTA">Recepcionista</option></select></label><button :disabled="loading" class="w-full rounded-xl bg-lilac-700 py-3 font-semibold text-white">Crear empleado</button><button type="button" class="w-full text-sm font-semibold text-lilac-700" @click="loadEmployees">Cancelar</button></form>

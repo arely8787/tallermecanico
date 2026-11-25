@@ -17,14 +17,11 @@ import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.springframework.web.filter.OncePerRequestFilter
-import java.security.SecureRandom
-import java.util.*
-import java.util.concurrent.ConcurrentHashMap
-import mx.taller.api.domain.Role
 import mx.taller.api.domain.UserRepository
 import mx.taller.api.domain.UserStatus
 
 @Configuration @EnableWebSecurity @EnableMethodSecurity
+@org.springframework.scheduling.annotation.EnableScheduling
 class SecurityConfig(private val tokenFilter: TokenFilter) {
   @Bean fun passwordEncoder(): PasswordEncoder = BCryptPasswordEncoder(12)
   /** Distingue la falta de autenticación (401) de los permisos insuficientes (403). */
@@ -46,19 +43,12 @@ class SecurityConfig(private val tokenFilter: TokenFilter) {
 }
 
 @Component
-class TokenService {
-  private val tokens = ConcurrentHashMap<String, Pair<Long, Role>>()
-  fun create(userId: Long, role: Role): String { val bytes=ByteArray(32); SecureRandom().nextBytes(bytes); return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).also { tokens[it]=userId to role } }
-  fun lookup(token: String) = tokens[token]
-}
-
-@Component
 class TokenFilter(private val tokens: TokenService, private val users: UserRepository): OncePerRequestFilter() {
  override fun doFilterInternal(req: HttpServletRequest, res: HttpServletResponse, chain: FilterChain) {
-   val token=req.getHeader("Authorization")?.removePrefix("Bearer ")
+   val token=req.getHeader("Authorization")?.takeIf { it.startsWith("Bearer ") }?.removePrefix("Bearer ")
    token?.let { tokens.lookup(it) }?.let { (id, _) ->
      val user = users.findById(id).orElse(null)
-     if (user?.status != UserStatus.ACTIVE) return@let
+     if (user?.status != UserStatus.ACTIVE || !tokens.isCurrent(token!!, user.passwordHash)) return@let
      val auth=UsernamePasswordAuthenticationToken(id, null, listOf(SimpleGrantedAuthority("ROLE_${user.role}")))
      org.springframework.security.core.context.SecurityContextHolder.getContext().authentication=auth
    }

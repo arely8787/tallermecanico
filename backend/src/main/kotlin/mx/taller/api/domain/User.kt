@@ -18,13 +18,21 @@ class User(
   @Column(nullable = false) var passwordHash: String = "",
   @Enumerated(EnumType.STRING) @Column(nullable = false) var role: Role = Role.CLIENTE,
   @Enumerated(EnumType.STRING) @Column(nullable = false) var status: UserStatus = UserStatus.ACTIVE,
+  /** Solo SHA-256 hexadecimal; nunca el token enviado por correo. */
   var resetToken: String? = null,
   var resetExpiresAt: Instant? = null
 )
 
 interface UserRepository : org.springframework.data.jpa.repository.JpaRepository<User, Long> {
   fun findByEmail(email: String): User?
+  @org.springframework.data.jpa.repository.Lock(LockModeType.PESSIMISTIC_WRITE)
   fun findByResetToken(resetToken: String): User?
+  @org.springframework.data.jpa.repository.Lock(LockModeType.PESSIMISTIC_WRITE)
+  @org.springframework.data.jpa.repository.Query("select u from User u where u.email = :email")
+  fun lockByEmail(@org.springframework.data.repository.query.Param("email") email: String): User?
+  @org.springframework.data.jpa.repository.Lock(LockModeType.PESSIMISTIC_WRITE)
+  @org.springframework.data.jpa.repository.Query("select u from User u where u.id = :id")
+  fun lockById(@org.springframework.data.repository.query.Param("id") id: Long): User?
   fun countByRoleAndStatus(role: Role, status: UserStatus): Long
 }
 

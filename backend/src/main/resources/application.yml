@@ -1,4 +1,17 @@
 spring:
+  mail:
+    host: ${SMTP_HOST:localhost}
+    port: ${SMTP_PORT:587}
+    username: ${SMTP_USERNAME:}
+    password: ${SMTP_PASSWORD:}
+    properties:
+      mail.debug: false
+      mail.smtp.auth: ${SMTP_AUTH:true}
+      mail.smtp.starttls.enable: ${SMTP_STARTTLS:true}
+      mail.smtp.starttls.required: ${SMTP_STARTTLS:true}
+      mail.smtp.connectiontimeout: 5000
+      mail.smtp.timeout: 5000
+      mail.smtp.writetimeout: 5000
   servlet:
     multipart:
       max-file-size: 20MB
@@ -18,3 +31,8 @@ server:
     include-message: never
 postal:
   catalog-path: ${POSTAL_CATALOG_PATH:data/CPdescarga.txt}
+
+recovery:
+  mail-enabled: ${RECOVERY_MAIL_ENABLED:false}
+  base-url: ${RECOVERY_BASE_URL:}
+  from: ${SMTP_FROM:}

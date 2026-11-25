@@ -46,7 +46,7 @@ import org.mockito.Mockito.verifyNoMoreInteractions
 @WebMvcTest(controllers = [AuthController::class])
 @ContextConfiguration(classes = [
   AuthController::class, UserFacade::class, SecurityConfig::class,
-  TokenFilter::class, TokenService::class
+  TokenFilter::class, TokenService::class, PasswordRecoveryService::class
 ])
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @ExtendWith(OutputCaptureExtension::class)
@@ -55,6 +55,7 @@ class AuthSecurityTest {
   @Autowired private lateinit var mapper: ObjectMapper
   @Autowired private lateinit var encoder: PasswordEncoder
   @Autowired private lateinit var tokens: TokenService
+  @MockitoBean private lateinit var recoveryMail: RecoveryMail
   @MockitoBean private lateinit var users: UserRepository
 
   @Test
@@ -131,7 +132,7 @@ class AuthSecurityTest {
   @Test
   fun recuperacionRespondeIgualSinExponerTokenParaAmbosCorreos(output: CapturedOutput) {
     val user = user(Role.CLIENTE)
-    `when`(users.findByEmail(user.email)).thenReturn(user)
+    `when`(users.lockByEmail(user.email)).thenReturn(user)
     val existing = forgot(user.email)
     val absent = forgot("ausente@example.test")
 
@@ -141,16 +142,21 @@ class AuthSecurityTest {
     assertThat(mapper.readTree(existing.contentAsString).fieldNames().asSequence().toList())
       .containsExactly("message")
     val internalToken = requireNotNull(user.resetToken)
-    assertThat(existing.contentAsString).doesNotContain(internalToken)
-    assertThat(absent.contentAsString).doesNotContain(internalToken)
-    assertThat(output.all).doesNotContain(internalToken, PASSWORD, user.passwordHash)
+    val sent = org.mockito.Mockito.mockingDetails(recoveryMail).invocations.single().arguments[1] as String
+    verify(recoveryMail).send(user.email, sent)
+    assertThat(internalToken).isEqualTo(PasswordRecoveryService.digest(sent)).hasSize(64)
+    assertThat(sent).isNotEqualTo(internalToken)
+    verifyNoMoreInteractions(recoveryMail)
+    assertThat(existing.contentAsString).doesNotContain(internalToken, sent)
+    assertThat(absent.contentAsString).doesNotContain(internalToken, sent)
+    assertThat(output.all).doesNotContain(internalToken, sent, PASSWORD, user.passwordHash)
   }
 
   @Test
   fun recuperacionConservaCaducidadDeTreintaMinutosYReemplazaToken() {
     val user = user(Role.CLIENTE)
     user.resetToken = "token-anterior-ficticio"
-    `when`(users.findByEmail(user.email)).thenReturn(user)
+    `when`(users.lockByEmail(user.email)).thenReturn(user)
     val before = Instant.now()
     forgot(user.email)
     val after = Instant.now()
@@ -164,14 +170,15 @@ class AuthSecurityTest {
   @Test
   fun recuperacionDeCorreoInexistenteNoCreaNiGuardaUsuario() {
     forgot("ausente@example.test")
-    verify(users).findByEmail("ausente@example.test")
+    verify(users).lockByEmail("ausente@example.test")
     verifyNoMoreInteractions(users)
+    verifyNoInteractions(recoveryMail)
   }
 
   @Test
   fun recuperacionAplicaEsperaMinimaEnAmbasRutas() {
     val user = user(Role.CLIENTE)
-    `when`(users.findByEmail(user.email)).thenReturn(user)
+    `when`(users.lockByEmail(user.email)).thenReturn(user)
     // Solo un límite inferior: no depende de la velocidad ni de la carga del equipo de CI.
     for (email in listOf(user.email, "ausente@example.test")) {
       val started = System.nanoTime()
@@ -183,16 +190,106 @@ class AuthSecurityTest {
   @Test
   fun resetRechazaTokenCaducado() {
     val user = user(Role.CLIENTE)
-    user.resetToken = "token-vencido-ficticio"
+    user.resetToken = PasswordRecoveryService.digest("token-vencido-ficticio")
     user.resetExpiresAt = Instant.now().minusSeconds(1)
     `when`(users.findByResetToken(user.resetToken!!)).thenReturn(user)
     mvc.perform(post("/api/auth/reset-password")
       .contentType(MediaType.APPLICATION_JSON)
-      .content(mapper.writeValueAsString(mapOf("token" to user.resetToken, "password" to PASSWORD))))
+      .content(mapper.writeValueAsString(mapOf("token" to "token-vencido-ficticio", "password" to PASSWORD))))
       .andExpect(status().isBadRequest)
       .andExpect(jsonPath("$.developmentToken").doesNotExist())
       .andExpect(jsonPath("$.token").doesNotExist())
     verify(users, never()).save(user)
+  }
+
+  @Test
+  fun enlaceEnviadoPermiteCambiarContrasenaUnaSolaVez() {
+    val user = user(Role.CLIENTE)
+    `when`(users.lockByEmail(user.email)).thenReturn(user)
+    forgot(user.email)
+    val sent = org.mockito.Mockito.mockingDetails(recoveryMail).invocations.single().arguments[1] as String
+    verify(recoveryMail).send(user.email, sent)
+    val token = sent
+    `when`(users.findByResetToken(PasswordRecoveryService.digest(token))).thenAnswer { if (user.resetToken == PasswordRecoveryService.digest(token)) user else null }
+    val request = mapper.writeValueAsString(mapOf("token" to token, "password" to "Nueva-clave-ficticia!"))
+    mvc.perform(post("/api/auth/reset-password").contentType(MediaType.APPLICATION_JSON).content(request))
+      .andExpect(status().isOk)
+      .andExpect(jsonPath("$.token").doesNotExist())
+    assertThat(encoder.matches("Nueva-clave-ficticia!", user.passwordHash)).isTrue()
+    assertThat(user.resetToken).isNull()
+    assertThat(user.resetExpiresAt).isNull()
+    mvc.perform(post("/api/auth/reset-password").contentType(MediaType.APPLICATION_JSON).content(request))
+      .andExpect(status().isBadRequest)
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = [false, true])
+  fun cambiarORestablecerRevocaTodasLasSesiones(change: Boolean) {
+    val user = user(Role.ADMIN)
+    `when`(users.findById(user.id!!)).thenReturn(Optional.of(user))
+    `when`(users.findByEmail(user.email)).thenReturn(user)
+    `when`(users.lockById(user.id!!)).thenReturn(user)
+    user.resetToken = PasswordRecoveryService.digest("pendiente-ficticio")
+    user.resetExpiresAt = Instant.now().plusSeconds(1800)
+    `when`(users.findByResetToken(user.resetToken!!)).thenReturn(user)
+    val previous = (1..2).map { tokens.create(user.id!!, user.role, user.passwordHash) }
+    previous.forEach { mvc.perform(get("/api/users").header("Authorization", "Bearer $it")).andExpect(status().isOk) }
+    val path = if (change) "/api/account/password" else "/api/auth/reset-password"
+    val body = if (change) mapOf("currentPassword" to PASSWORD, "password" to "Nueva-ficticia!")
+      else mapOf("token" to "pendiente-ficticio", "password" to "Nueva-ficticia!")
+    mvc.perform(post(path).header("Authorization", "Bearer ${previous.first()}")
+      .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(body))).andExpect(status().isOk)
+    assertThat(user.resetToken).isNull()
+    assertThat(user.resetExpiresAt).isNull()
+    assertThat(user.passwordHash).startsWith("\$2a\$12\$")
+    previous.forEach { mvc.perform(get("/api/users").header("Authorization", "Bearer $it")).andExpect(status().isUnauthorized) }
+    checkLogin(user, PASSWORD, false)
+    checkLogin(user, "Nueva-ficticia!", true)
+  }
+
+  @Test
+  fun cambioExigeSesionYClaveActualCorrecta() {
+    val user = user(Role.ADMIN)
+    `when`(users.findById(user.id!!)).thenReturn(Optional.of(user))
+    `when`(users.lockById(user.id!!)).thenReturn(user)
+    val token = tokens.create(user.id!!, user.role, user.passwordHash)
+    val request = mapper.writeValueAsString(mapOf("currentPassword" to "incorrecta", "password" to "Nueva-ficticia!"))
+    mvc.perform(post("/api/account/password").contentType(MediaType.APPLICATION_JSON).content(request)).andExpect(status().isUnauthorized)
+    mvc.perform(post("/api/account/password").header("Authorization", "Bearer $token")
+      .contentType(MediaType.APPLICATION_JSON).content(request)).andExpect(status().isBadRequest)
+    assertThat(encoder.matches(PASSWORD, user.passwordHash)).isTrue()
+    mvc.perform(get("/api/users").header("Authorization", "Bearer $token")).andExpect(status().isOk)
+  }
+
+  @Test
+  fun logoutRevocaBearerYConservaOtrasSesiones() {
+    val user = user(Role.ADMIN)
+    `when`(users.findById(user.id!!)).thenReturn(Optional.of(user))
+    val token = tokens.create(user.id!!, user.role, user.passwordHash)
+    val other = tokens.create(user.id!!, user.role, user.passwordHash)
+    mvc.perform(post("/api/auth/logout").header("Authorization", "Bearer $token"))
+      .andExpect(status().isNoContent).andExpect(content().string(""))
+    assertThat(tokens.lookup(token)).isNull()
+    mvc.perform(get("/api/users").header("Authorization", "Bearer $token")).andExpect(status().isUnauthorized)
+    mvc.perform(get("/api/users").header("Authorization", "Bearer $other")).andExpect(status().isOk)
+    mvc.perform(post("/api/auth/logout").header("Authorization", "Bearer $token")).andExpect(status().isNoContent)
+  }
+
+  @Test
+  fun logoutSinTokenOConTokenInvalidoEsIdempotente() {
+    mvc.perform(post("/api/auth/logout")).andExpect(status().isNoContent)
+    mvc.perform(post("/api/auth/logout").header("Authorization", "Bearer invalido-ficticio"))
+      .andExpect(status().isNoContent)
+    verifyNoInteractions(users)
+  }
+
+  private fun checkLogin(user: User, password: String, success: Boolean) {
+    val result = mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+      .content(mapper.writeValueAsString(mapOf("email" to user.email, "password" to password))))
+    if (!success) { result.andExpect(status().isUnauthorized); return }
+    val response = result.andExpect(status().isOk).andReturn().response
+    val token = mapper.readTree(response.contentAsString)["token"].asText()
+    mvc.perform(get("/api/users").header("Authorization", "Bearer $token")).andExpect(status().isOk)
   }
 
   private fun forgot(email: String) = mvc.perform(post("/api/auth/forgot-password")
@@ -207,7 +304,7 @@ class AuthSecurityTest {
   private fun bearer(role: Role): String {
     val user = user(role)
     `when`(users.findById(user.id!!)).thenReturn(Optional.of(user))
-    return "Bearer ${tokens.create(user.id!!, role)}"
+    return "Bearer ${tokens.create(user.id!!, role, user.passwordHash)}"
   }
 
   private fun user(role: Role) = User(

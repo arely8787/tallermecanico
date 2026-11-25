@@ -12,52 +12,57 @@ import org.springframework.web.bind.annotation.*
 import org.springframework.security.access.prepost.PreAuthorize
 import mx.taller.api.security.TokenService
 import java.security.SecureRandom
-import java.time.Instant
-import java.time.temporal.ChronoUnit
 import java.util.*
 import java.util.concurrent.TimeUnit
 
 data class LoginRequest(@field:Email val email: String, @field:NotBlank val password: String)
 data class ForgotRequest(@field:Email val email: String)
 data class ResetRequest(@field:NotBlank val token: String, @field:Size(min=8) val password: String)
+data class ChangePasswordRequest(@field:NotBlank val currentPassword: String, @field:Size(min=8) val password: String)
 data class AssignRoleRequest(val role: Role, val status: UserStatus = UserStatus.ACTIVE)
 data class CreateEmployeeRequest(@field:NotBlank val name: String, @field:Email val email: String, @field:Size(min=8) val password: String, val role: Role)
 
 @RestController @RequestMapping("/api")
-class AuthController(private val users: UserRepository, private val employeeFacade: UserFacade, private val encoder: PasswordEncoder, private val tokens: TokenService) {
+class AuthController(private val users: UserRepository, private val employeeFacade: UserFacade, private val encoder: PasswordEncoder, private val tokens: TokenService, private val recoveryMail: RecoveryMail, private val passwords: PasswordRecoveryService) {
   @PostMapping("/auth/login") fun login(@Valid @RequestBody body: LoginRequest): ResponseEntity<Any> {
     val user = users.findByEmail(body.email.lowercase()) ?: return unauthorized()
     if (!encoder.matches(body.password, user.passwordHash)) return unauthorized()
     if (user.status != UserStatus.ACTIVE) return ResponseEntity.status(HttpStatus.FORBIDDEN).body(mapOf("message" to if (user.status == UserStatus.SUSPENDED) "Tu cuenta está suspendida. Contacta al administrador." else "Tu cuenta está pendiente de aprobación o fue deshabilitada."))
-    val token=tokens.create(user.id!!, user.role)
+    val token=tokens.create(user.id!!, user.role, user.passwordHash)
     return ResponseEntity.ok(mapOf("token" to token, "user" to mapOf("id" to user.id, "name" to user.name, "email" to user.email, "role" to user.role)))
+  }
+  /** Revoca únicamente el bearer presentado; idempotente, incluso si ya expiró. */
+  @PostMapping("/auth/logout") fun logout(@RequestHeader(value = "Authorization", required = false) authorization: String?): ResponseEntity<Void> {
+    authorization?.takeIf { it.startsWith("Bearer ") }?.removePrefix("Bearer ")?.let(tokens::revoke)
+    return ResponseEntity.noContent().build()
   }
   /**
    * Responde HTTP 200 con el mismo mensaje para cualquier correo válido, sin exponer tokens.
    * Genera aleatoriedad en ambas rutas y compensa el tiempo de procesamiento hasta un mínimo
    * común para reducir la enumeración por latencia; no garantiza tiempo constante bajo carga.
-   * El token se conserva internamente durante 30 minutos. La entrega por correo está pendiente.
+   * Solo el hash del token se conserva internamente durante 30 minutos. La entrega SMTP se encola sin alterar la respuesta pública.
    */
   @PostMapping("/auth/forgot-password") fun forgot(@Valid @RequestBody body: ForgotRequest): ResponseEntity<Any> {
     val started = System.nanoTime()
     try {
       val token = randomToken()
-      val user = users.findByEmail(body.email.lowercase())
-      if (user != null) {
-        user.resetToken = token
-        user.resetExpiresAt = Instant.now().plus(30, ChronoUnit.MINUTES)
-        users.save(user)
-      }
+      val recipient = passwords.issue(body.email.lowercase(), token)
+      if (recipient != null) recoveryMail.send(recipient, token)
       return ResponseEntity.ok(mapOf("message" to "Si existe una cuenta, recibirás instrucciones de recuperación."))
     } finally {
       awaitRecoveryResponse(started)
     }
   }
   @PostMapping("/auth/reset-password") fun reset(@Valid @RequestBody body: ResetRequest): ResponseEntity<Any> {
-    val user=users.findByResetToken(body.token) ?: return ResponseEntity.badRequest().body(mapOf("message" to "Token inválido o expirado"))
-    if (user.resetExpiresAt?.isBefore(Instant.now()) != false) return ResponseEntity.badRequest().body(mapOf("message" to "Token inválido o expirado"))
-    user.passwordHash=encoder.encode(body.password); user.resetToken=null; user.resetExpiresAt=null; users.save(user)
+    if (!passwords.reset(body.token, body.password)) return ResponseEntity.badRequest().body(mapOf("message" to "Token inválido o expirado"))
     return ResponseEntity.ok(mapOf("message" to "Contraseña actualizada. Ya puedes iniciar sesión."))
+  }
+  /** Cambia la contraseña autenticada y revoca sesiones y enlaces anteriores. */
+  @PostMapping("/account/password") fun changePassword(@Valid @RequestBody body: ChangePasswordRequest,
+    authentication: org.springframework.security.core.Authentication): ResponseEntity<Any> {
+    if (!passwords.change(actorId(authentication), body.currentPassword, body.password))
+      return ResponseEntity.badRequest().body(mapOf("message" to "No se pudo cambiar la contraseña"))
+    return ResponseEntity.ok(mapOf("message" to "Contraseña actualizada. Inicia sesión de nuevo."))
   }
   @PreAuthorize("hasRole('ADMIN')") @PostMapping("/users") fun createEmployee(@Valid @RequestBody body: CreateEmployeeRequest): ResponseEntity<Any> {
     if (body.role !in STAFF_ROLES) return ResponseEntity.badRequest().body(mapOf("message" to "Solo puedes crear los roles de empleado autorizados"))
