@@ -27,9 +27,19 @@ import mx.taller.api.domain.UserStatus
 @Configuration @EnableWebSecurity @EnableMethodSecurity
 class SecurityConfig(private val tokenFilter: TokenFilter) {
   @Bean fun passwordEncoder(): PasswordEncoder = BCryptPasswordEncoder(12)
+  /** Distingue la falta de autenticación (401) de los permisos insuficientes (403). */
   @Bean fun filterChain(http: HttpSecurity): SecurityFilterChain = http
     .csrf { it.disable() }.cors { }
     .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
+    .exceptionHandling { exceptions ->
+      exceptions.authenticationEntryPoint { _, response, _ ->
+        response.status = HttpServletResponse.SC_UNAUTHORIZED
+        response.setHeader("WWW-Authenticate", "Bearer")
+        response.contentType = "application/json"
+        response.characterEncoding = "UTF-8"
+        response.writer.write("""{"message":"Se requiere un token de autenticación válido"}""")
+      }
+    }
     .authorizeHttpRequests { it.requestMatchers("/api/auth/**").permitAll().anyRequest().authenticated() }
     .addFilterBefore(tokenFilter, UsernamePasswordAuthenticationFilter::class.java)
     .build()
