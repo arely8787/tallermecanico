@@ -220,7 +220,7 @@ async function navigate(target) {
   if (target === 'workshops') await loadWorkshops(true)
 }
 const loggingOut = ref(false)
-/** Evita cierres duplicados y conserva la sesión si no se confirma la revocación remota. */
+/** Evita cierres duplicados; limpia también ante 401 y conserva la sesión ante otros errores. */
 async function logout() {
   if (loggingOut.value) return
   loggingOut.value = true

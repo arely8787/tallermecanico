@@ -22,3 +22,13 @@ test('no confirma logout cuando el servidor falla', async () => {
 test('no confirma logout cuando falla la conexión', async () => {
   await assert.rejects(revokeSession('token-ficticio', async () => { throw new TypeError('Fallo de red simulado') }))
 })
+
+
+test('logout acepta 401 para permitir limpiar la sesión local y volver al login sin error', async () => {
+  await assert.doesNotReject(revokeSession('token-ficticio', async () => new Response(null, { status: 401 })))
+})
+
+test('logout conserva el error ante 403', async () => {
+  await assert.rejects(revokeSession('token-ficticio', async () => new Response(null, { status: 403 })),
+    { message: 'No se pudo cerrar la sesión. Inténtalo de nuevo.' })
+})

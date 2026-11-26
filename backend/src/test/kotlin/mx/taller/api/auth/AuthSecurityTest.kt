@@ -43,7 +43,9 @@ import org.mockito.Mockito.verifyNoMoreInteractions
  * El slice MVC no carga JPA, conexiones, migraciones ni datos iniciales.
  * Comprueba también la respuesta uniforme de recuperación sin revelar credenciales.
  */
-@WebMvcTest(controllers = [AuthController::class])
+@WebMvcTest(controllers = [AuthController::class], excludeAutoConfiguration = [
+  org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration::class
+])
 @ContextConfiguration(classes = [
   AuthController::class, UserFacade::class, SecurityConfig::class,
   TokenFilter::class, TokenService::class, PasswordRecoveryService::class
@@ -272,15 +274,50 @@ class AuthSecurityTest {
     assertThat(tokens.lookup(token)).isNull()
     mvc.perform(get("/api/users").header("Authorization", "Bearer $token")).andExpect(status().isUnauthorized)
     mvc.perform(get("/api/users").header("Authorization", "Bearer $other")).andExpect(status().isOk)
-    mvc.perform(post("/api/auth/logout").header("Authorization", "Bearer $token")).andExpect(status().isNoContent)
+    mvc.perform(post("/api/auth/logout").header("Authorization", "Bearer $token")).andExpect(status().isUnauthorized)
   }
 
   @Test
-  fun logoutSinTokenOConTokenInvalidoEsIdempotente() {
-    mvc.perform(post("/api/auth/logout")).andExpect(status().isNoContent)
+  fun logoutSinTokenOConTokenInvalidoRequiereAutenticacion() {
+    mvc.perform(post("/api/auth/logout")).andExpect(status().isUnauthorized)
     mvc.perform(post("/api/auth/logout").header("Authorization", "Bearer invalido-ficticio"))
-      .andExpect(status().isNoContent)
+      .andExpect(status().isUnauthorized)
     verifyNoInteractions(users)
+  }
+
+  @Test
+  fun rutasAuthNoDeclaradasYMetodosDistintosDePostRequierenBearer() {
+    for (path in listOf("/api/auth/login", "/api/auth/forgot-password", "/api/auth/reset-password")) {
+      mvc.perform(get(path)).andExpect(status().isUnauthorized)
+      mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path))
+        .andExpect(status().isUnauthorized)
+    }
+    mvc.perform(post("/api/auth/futura-ruta")).andExpect(status().isUnauthorized)
+  }
+
+  @Test
+  fun basicYFormularioNoAutenticanNiRedirigen() {
+    mvc.perform(get("/api/users").header("Authorization", "Basic dXNlcjpmYWtl"))
+      .andExpect(status().isUnauthorized)
+      .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("WWW-Authenticate", "Bearer"))
+    mvc.perform(get("/login")).andExpect(status().isUnauthorized)
+    mvc.perform(post("/login").param("username", "user").param("password", "ficticia"))
+      .andExpect(status().isUnauthorized)
+    val filters = chain.getFilters("/api/users")
+    assertThat(filters.none { it is org.springframework.security.web.authentication.www.BasicAuthenticationFilter }).isTrue()
+    assertThat(filters.none { it is org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter }).isTrue()
+  }
+
+  @Autowired private lateinit var chain: org.springframework.security.web.FilterChainProxy
+  @Autowired private lateinit var context: org.springframework.context.ApplicationContext
+
+  @Test
+  fun aplicacionExcluyeUsuarioPredeterminadoDeSpring() {
+    val config = mx.taller.api.TallerApplication::class.java
+      .getAnnotation(org.springframework.boot.autoconfigure.SpringBootApplication::class.java)
+    assertThat(config.exclude.toList()).contains(
+      org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration::class)
+    assertThat(context.getBeansOfType(org.springframework.security.core.userdetails.UserDetailsService::class.java)).isEmpty()
   }
 
   private fun checkLogin(user: User, password: String, success: Boolean) {

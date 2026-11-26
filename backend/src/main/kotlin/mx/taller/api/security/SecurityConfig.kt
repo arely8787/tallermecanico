@@ -27,6 +27,8 @@ class SecurityConfig(private val tokenFilter: TokenFilter) {
   /** Distingue la falta de autenticación (401) de los permisos insuficientes (403). */
   @Bean fun filterChain(http: HttpSecurity): SecurityFilterChain = http
     .csrf { it.disable() }.cors { }
+    .httpBasic { it.disable() }
+    .formLogin { it.disable() }
     .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
     .exceptionHandling { exceptions ->
       exceptions.authenticationEntryPoint { _, response, _ ->
@@ -37,7 +39,11 @@ class SecurityConfig(private val tokenFilter: TokenFilter) {
         response.writer.write("""{"message":"Se requiere un token de autenticación válido"}""")
       }
     }
-    .authorizeHttpRequests { it.requestMatchers("/api/auth/**").permitAll().anyRequest().authenticated() }
+    .authorizeHttpRequests {
+      it.requestMatchers(org.springframework.http.HttpMethod.POST,
+        "/api/auth/login", "/api/auth/forgot-password", "/api/auth/reset-password")
+        .permitAll().anyRequest().authenticated()
+    }
     .addFilterBefore(tokenFilter, UsernamePasswordAuthenticationFilter::class.java)
     .build()
 }
